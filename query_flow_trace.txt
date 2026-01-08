@@ -1,0 +1,795 @@
+================================================================================
+COMPLETE QUERY FLOW: FROM FRONTEND TO BACKEND
+================================================================================
+
+This document traces a user query through the entire system, showing how data
+flows from the web interface through the RAG pipeline and back.
+
+================================================================================
+OVERVIEW DIAGRAM
+================================================================================
+
+User Types Question
+        ↓
+    Frontend (script.js)
+        ↓
+    POST /api/query
+        ↓
+    FastAPI Endpoint (app.py)
+        ↓
+    RAGSystem.query()
+        ↓
+    AIGenerator.generate_response()
+        ↓
+    Claude API (with tools)
+        ↓
+    Tool Execution (search_course_content)
+        ↓
+    VectorStore.search()
+        ↓
+    ChromaDB Query
+        ↓
+    Results → AIGenerator → RAGSystem → FastAPI → Frontend
+        ↓
+    Display to User
+
+
+================================================================================
+STEP-BY-STEP FLOW
+================================================================================
+
+--------------------------------------------------------------------------------
+STEP 1: User Interaction (Frontend - script.js:45-96)
+--------------------------------------------------------------------------------
+
+Location: frontend/script.js
+
+User types a question and clicks send (or presses Enter).
+
+1.1 Event Handler Triggered:
+    - sendButton click or Enter keypress
+    - Calls sendMessage() function
+
+1.2 Input Validation & UI Update:
+    - Get query text from chatInput
+    - Disable input fields (prevents multiple submissions)
+    - Add user message to chat UI with addMessage(query, 'user')
+    - Display loading animation (3 dots)
+
+1.3 HTTP Request Sent (script.js:63-72):
+    ```javascript
+    fetch('/api/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            query: query,
+            session_id: currentSessionId  // null for first query
+        })
+    })
+    ```
+
+    Payload Structure:
+    {
+        "query": "What is prompt caching?",
+        "session_id": "session_1"  // or null
+    }
+
+
+--------------------------------------------------------------------------------
+STEP 2: API Endpoint Handler (Backend - app.py:56-74)
+--------------------------------------------------------------------------------
+
+Location: backend/app.py
+
+FastAPI receives the POST request at /api/query endpoint.
+
+2.1 Request Validation:
+    - Pydantic model QueryRequest validates the JSON
+    - Ensures 'query' field exists (required)
+    - 'session_id' is optional
+
+2.2 Session Management (app.py:61-63):
+    ```python
+    session_id = request.session_id
+    if not session_id:
+        session_id = rag_system.session_manager.create_session()
+    ```
+
+    - If no session_id provided, creates new session
+    - Session IDs format: "session_1", "session_2", etc.
+
+2.3 Delegate to RAG System (app.py:66):
+    ```python
+    answer, sources = rag_system.query(request.query, session_id)
+    ```
+
+2.4 Return Response (app.py:68-72):
+    ```python
+    return QueryResponse(
+        answer=answer,
+        sources=sources,
+        session_id=session_id
+    )
+    ```
+
+
+--------------------------------------------------------------------------------
+STEP 3: RAG System Orchestration (rag_system.py:102-140)
+--------------------------------------------------------------------------------
+
+Location: backend/rag_system.py
+
+RAGSystem.query() orchestrates the entire RAG pipeline.
+
+3.1 Format Query (rag_system.py:114):
+    ```python
+    prompt = f"Answer this question about course materials: {query}"
+    ```
+
+3.2 Retrieve Conversation History (rag_system.py:117-119):
+    ```python
+    history = None
+    if session_id:
+        history = self.session_manager.get_conversation_history(session_id)
+    ```
+
+    Example history format:
+    "User: What is Claude?
+     Assistant: Claude is an AI assistant...
+     User: How does it work?"
+
+    - Includes last 2 exchanges (4 messages total - configured by MAX_HISTORY)
+    - Returns None for first query in session
+
+3.3 Call AI Generator (rag_system.py:122-127):
+    ```python
+    response = self.ai_generator.generate_response(
+        query=prompt,
+        conversation_history=history,
+        tools=self.tool_manager.get_tool_definitions(),
+        tool_manager=self.tool_manager
+    )
+    ```
+
+    Passes:
+    - The formatted query
+    - Conversation history for context
+    - Tool definitions (search_course_content)
+    - Tool manager for executing tools
+
+3.4 Extract Sources (rag_system.py:130-133):
+    ```python
+    sources = self.tool_manager.get_last_sources()
+    self.tool_manager.reset_sources()
+    ```
+
+    - Gets sources from most recent search
+    - Resets for next query
+
+3.5 Update History (rag_system.py:136-137):
+    ```python
+    if session_id:
+        self.session_manager.add_exchange(session_id, query, response)
+    ```
+
+    - Stores both user query and assistant response
+    - Auto-truncates to maintain MAX_HISTORY limit
+
+3.6 Return Results:
+    ```python
+    return response, sources
+    ```
+
+
+--------------------------------------------------------------------------------
+STEP 4: AI Generation with Claude (ai_generator.py:43-87)
+--------------------------------------------------------------------------------
+
+Location: backend/ai_generator.py
+
+AIGenerator.generate_response() handles Claude API interaction.
+
+4.1 Build System Prompt (ai_generator.py:61-65):
+    ```python
+    system_content = (
+        f"{self.SYSTEM_PROMPT}\n\nPrevious conversation:\n{conversation_history}"
+        if conversation_history
+        else self.SYSTEM_PROMPT
+    )
+    ```
+
+    SYSTEM_PROMPT includes:
+    - Role: AI assistant for course materials
+    - Search tool usage rules (one search max)
+    - Response protocol (concise, educational)
+    - Instructions not to mention "based on search results"
+
+4.2 Prepare API Parameters (ai_generator.py:68-77):
+    ```python
+    api_params = {
+        "model": "claude-sonnet-4-20250514",
+        "temperature": 0,
+        "max_tokens": 800,
+        "messages": [{"role": "user", "content": query}],
+        "system": system_content,
+        "tools": tools,  # search_course_content definition
+        "tool_choice": {"type": "auto"}
+    }
+    ```
+
+4.3 First Claude API Call (ai_generator.py:80):
+    ```python
+    response = self.client.messages.create(**api_params)
+    ```
+
+    Claude analyzes the query and decides:
+    - Option A: Answer directly (general knowledge)
+    - Option B: Use search_course_content tool (course-specific)
+
+4.4 Check Response Type (ai_generator.py:83-84):
+    ```python
+    if response.stop_reason == "tool_use" and tool_manager:
+        return self._handle_tool_execution(response, api_params, tool_manager)
+    ```
+
+    - If stop_reason == "tool_use": Claude wants to search
+    - Otherwise: Direct answer, return response.content[0].text
+
+
+--------------------------------------------------------------------------------
+STEP 5: Tool Execution (ai_generator.py:89-135)
+--------------------------------------------------------------------------------
+
+Location: backend/ai_generator.py
+
+If Claude decides to use the search tool, handle tool execution.
+
+5.1 Extract Tool Call (ai_generator.py:109-110):
+    ```python
+    for content_block in initial_response.content:
+        if content_block.type == "tool_use":
+    ```
+
+    Example content_block:
+    {
+        "type": "tool_use",
+        "id": "toolu_123",
+        "name": "search_course_content",
+        "input": {
+            "query": "prompt caching",
+            "course_name": "Computer Use",
+            "lesson_number": 5
+        }
+    }
+
+5.2 Execute Tool (ai_generator.py:111-114):
+    ```python
+    tool_result = tool_manager.execute_tool(
+        content_block.name,   # "search_course_content"
+        **content_block.input # query, course_name, lesson_number
+    )
+    ```
+
+5.3 Format Tool Result (ai_generator.py:116-120):
+    ```python
+    tool_results.append({
+        "type": "tool_result",
+        "tool_use_id": content_block.id,
+        "content": tool_result  # Formatted search results
+    })
+    ```
+
+5.4 Second Claude API Call (ai_generator.py:122-134):
+    ```python
+    messages = [
+        {"role": "user", "content": original_query},
+        {"role": "assistant", "content": [tool_use_block]},
+        {"role": "user", "content": [tool_results]}
+    ]
+
+    final_response = self.client.messages.create(
+        model=...,
+        messages=messages,
+        system=system_content
+        # NO tools this time
+    )
+    ```
+
+    - Sends conversation showing tool use and results
+    - Claude generates final answer based on search results
+    - Returns final_response.content[0].text
+
+
+--------------------------------------------------------------------------------
+STEP 6: Tool Manager & Search Tool (search_tools.py:52-114)
+--------------------------------------------------------------------------------
+
+Location: backend/search_tools.py
+
+ToolManager.execute_tool() routes to CourseSearchTool.execute()
+
+6.1 Tool Execution Entry (search_tools.py:135-140):
+    ```python
+    def execute_tool(self, tool_name: str, **kwargs) -> str:
+        if tool_name not in self.tools:
+            return f"Tool '{tool_name}' not found"
+        return self.tools[tool_name].execute(**kwargs)
+    ```
+
+6.2 Search Tool Execute (search_tools.py:52-86):
+    ```python
+    def execute(self, query: str,
+                course_name: Optional[str] = None,
+                lesson_number: Optional[int] = None) -> str:
+
+        # Call vector store search
+        results = self.store.search(
+            query=query,
+            course_name=course_name,
+            lesson_number=lesson_number
+        )
+
+        # Handle errors
+        if results.error:
+            return results.error
+
+        # Handle empty results
+        if results.is_empty():
+            return f"No relevant content found..."
+
+        # Format and return results
+        return self._format_results(results)
+    ```
+
+6.3 Format Results (search_tools.py:88-114):
+    ```python
+    def _format_results(self, results: SearchResults) -> str:
+        formatted = []
+        sources = []
+
+        for doc, meta in zip(results.documents, results.metadata):
+            course_title = meta.get('course_title', 'unknown')
+            lesson_num = meta.get('lesson_number')
+
+            header = f"[{course_title}"
+            if lesson_num is not None:
+                header += f" - Lesson {lesson_num}"
+            header += "]"
+
+            source = course_title
+            if lesson_num is not None:
+                source += f" - Lesson {lesson_num}"
+            sources.append(source)
+
+            formatted.append(f"{header}\n{doc}")
+
+        self.last_sources = sources  # Store for UI
+        return "\n\n".join(formatted)
+    ```
+
+    Example formatted output:
+    "[Building Towards Computer Use with Anthropic - Lesson 5]
+     Prompt caching retains some of the results of processing prompts...
+
+     [Building Towards Computer Use with Anthropic - Lesson 5]
+     This can be a large cost and latency saver..."
+
+
+--------------------------------------------------------------------------------
+STEP 7: Vector Store Search (vector_store.py:61-100)
+--------------------------------------------------------------------------------
+
+Location: backend/vector_store.py
+
+VectorStore.search() performs the semantic search.
+
+7.1 Resolve Course Name (vector_store.py:78-83):
+    ```python
+    course_title = None
+    if course_name:
+        course_title = self._resolve_course_name(course_name)
+        if not course_title:
+            return SearchResults.empty(f"No course found matching '{course_name}'")
+    ```
+
+    - Uses semantic search on course_catalog collection
+    - Finds best matching course by title
+    - Allows fuzzy matching: "Computer Use" matches
+      "Building Towards Computer Use with Anthropic"
+
+7.2 Semantic Course Resolution (vector_store.py:102-116):
+    ```python
+    def _resolve_course_name(self, course_name: str) -> Optional[str]:
+        results = self.course_catalog.query(
+            query_texts=[course_name],
+            n_results=1
+        )
+
+        if results['documents'][0] and results['metadatas'][0]:
+            return results['metadatas'][0][0]['title']
+        return None
+    ```
+
+7.3 Build Filter (vector_store.py:118-133):
+    ```python
+    def _build_filter(self, course_title, lesson_number):
+        if course_title and lesson_number is not None:
+            return {"$and": [
+                {"course_title": course_title},
+                {"lesson_number": lesson_number}
+            ]}
+
+        if course_title:
+            return {"course_title": course_title}
+
+        return {"lesson_number": lesson_number}
+    ```
+
+7.4 Search Course Content (vector_store.py:92-98):
+    ```python
+    results = self.course_content.query(
+        query_texts=[query],
+        n_results=search_limit,  # default: 5
+        where=filter_dict  # course/lesson filters
+    )
+    return SearchResults.from_chroma(results)
+    ```
+
+    ChromaDB:
+    - Generates embedding for query using all-MiniLM-L6-v2
+    - Performs cosine similarity search against course_content collection
+    - Applies filters (course_title, lesson_number)
+    - Returns top 5 most relevant chunks
+
+
+--------------------------------------------------------------------------------
+STEP 8: ChromaDB Query Execution (Internal)
+--------------------------------------------------------------------------------
+
+Location: ChromaDB (external library)
+
+8.1 Embedding Generation:
+    - Converts query text to 384-dimensional vector
+    - Uses SentenceTransformer model: all-MiniLM-L6-v2
+
+8.2 Vector Search:
+    - Compares query embedding to all chunk embeddings in collection
+    - Calculates cosine similarity scores
+    - Filters by metadata (course_title, lesson_number)
+
+8.3 Ranking:
+    - Sorts by similarity score (lowest distance = highest similarity)
+    - Returns top N results (default: 5)
+
+8.4 Result Structure:
+    ```python
+    {
+        'documents': [[chunk1_text, chunk2_text, ...]],
+        'metadatas': [[
+            {'course_title': 'Course A', 'lesson_number': 5, 'chunk_index': 0},
+            {'course_title': 'Course A', 'lesson_number': 5, 'chunk_index': 1},
+            ...
+        ]],
+        'distances': [[0.23, 0.31, 0.45, ...]]  # Lower = more similar
+    }
+    ```
+
+
+--------------------------------------------------------------------------------
+STEP 9: Response Journey Back (Unwinding the Stack)
+--------------------------------------------------------------------------------
+
+9.1 ChromaDB → VectorStore:
+    - Raw results wrapped in SearchResults dataclass
+    - Includes documents, metadata, distances
+
+9.2 VectorStore → SearchTool:
+    - SearchResults object returned
+    - SearchTool formats with headers and tracks sources
+
+9.3 SearchTool → ToolManager → AIGenerator:
+    - Formatted string with search results
+    - Example:
+      "[Course Title - Lesson N]
+       Content chunk 1...
+
+       [Course Title - Lesson M]
+       Content chunk 2..."
+
+9.4 AIGenerator (Second Claude Call):
+    - Claude receives search results
+    - Synthesizes answer from results
+    - Returns final text response
+
+9.5 AIGenerator → RAGSystem:
+    - Final answer text returned
+    - RAGSystem extracts sources from ToolManager
+
+9.6 RAGSystem → FastAPI:
+    - Returns (answer, sources) tuple
+    - Example:
+      answer: "Prompt caching is a feature that retains..."
+      sources: ["Course A - Lesson 5", "Course A - Lesson 6"]
+
+9.7 FastAPI → Frontend:
+    - JSON response sent:
+    ```json
+    {
+        "answer": "Prompt caching is a feature that retains...",
+        "sources": ["Course A - Lesson 5", "Course A - Lesson 6"],
+        "session_id": "session_1"
+    }
+    ```
+
+
+--------------------------------------------------------------------------------
+STEP 10: Frontend Display (script.js:76-85)
+--------------------------------------------------------------------------------
+
+Location: frontend/script.js
+
+10.1 Receive Response (script.js:76):
+    ```javascript
+    const data = await response.json();
+    ```
+
+10.2 Update Session (script.js:79-81):
+    ```javascript
+    if (!currentSessionId) {
+        currentSessionId = data.session_id;
+    }
+    ```
+
+10.3 Remove Loading Animation (script.js:84):
+    ```javascript
+    loadingMessage.remove();
+    ```
+
+10.4 Display Answer (script.js:85):
+    ```javascript
+    addMessage(data.answer, 'assistant', data.sources);
+    ```
+
+    - Parses Markdown in answer using marked.js
+    - Displays sources in collapsible section
+    - Scrolls chat to bottom
+
+10.5 Re-enable Input (script.js:92-94):
+    ```javascript
+    chatInput.disabled = false;
+    sendButton.disabled = false;
+    chatInput.focus();
+    ```
+
+
+================================================================================
+EXAMPLE: COMPLETE FLOW WITH SAMPLE DATA
+================================================================================
+
+User Query: "What is prompt caching in lesson 5?"
+
+--------------------------------------------------------------------------------
+FRONTEND (script.js:68-71)
+--------------------------------------------------------------------------------
+POST /api/query
+{
+    "query": "What is prompt caching in lesson 5?",
+    "session_id": "session_1"
+}
+
+--------------------------------------------------------------------------------
+FASTAPI (app.py:66)
+--------------------------------------------------------------------------------
+rag_system.query("What is prompt caching in lesson 5?", "session_1")
+
+--------------------------------------------------------------------------------
+RAG SYSTEM (rag_system.py:114-127)
+--------------------------------------------------------------------------------
+prompt = "Answer this question about course materials: What is prompt caching in lesson 5?"
+history = "User: Who is the instructor?\nAssistant: Colt Steele..."
+
+ai_generator.generate_response(
+    query=prompt,
+    conversation_history=history,
+    tools=[search_course_content_definition],
+    tool_manager=tool_manager
+)
+
+--------------------------------------------------------------------------------
+AI GENERATOR - First Call (ai_generator.py:80)
+--------------------------------------------------------------------------------
+Claude API Request:
+{
+    "model": "claude-sonnet-4-20250514",
+    "temperature": 0,
+    "max_tokens": 800,
+    "messages": [{"role": "user", "content": "Answer this question..."}],
+    "system": "You are an AI assistant...\n\nPrevious conversation:\nUser: Who...",
+    "tools": [{
+        "name": "search_course_content",
+        "description": "Search course materials...",
+        "input_schema": {...}
+    }],
+    "tool_choice": {"type": "auto"}
+}
+
+Claude Response:
+{
+    "stop_reason": "tool_use",
+    "content": [{
+        "type": "tool_use",
+        "id": "toolu_abc123",
+        "name": "search_course_content",
+        "input": {
+            "query": "prompt caching",
+            "lesson_number": 5
+        }
+    }]
+}
+
+--------------------------------------------------------------------------------
+TOOL EXECUTION (search_tools.py:52-86)
+--------------------------------------------------------------------------------
+CourseSearchTool.execute(
+    query="prompt caching",
+    lesson_number=5
+)
+
+→ VectorStore.search(
+    query="prompt caching",
+    course_name=None,
+    lesson_number=5
+)
+
+→ ChromaDB Query:
+    - Embed "prompt caching" → [0.123, -0.456, 0.789, ...]
+    - Search course_content with filter {"lesson_number": 5}
+    - Return top 5 chunks
+
+Results:
+{
+    'documents': [
+        "Prompt caching retains some of the results...",
+        "This can be a large cost and latency saver..."
+    ],
+    'metadatas': [
+        {'course_title': 'Building Towards Computer Use with Anthropic',
+         'lesson_number': 5, 'chunk_index': 12},
+        {'course_title': 'Building Towards Computer Use with Anthropic',
+         'lesson_number': 5, 'chunk_index': 13}
+    ]
+}
+
+Formatted Tool Result:
+"[Building Towards Computer Use with Anthropic - Lesson 5]
+Prompt caching retains some of the results of processing prompts...
+
+[Building Towards Computer Use with Anthropic - Lesson 5]
+This can be a large cost and latency saver..."
+
+Sources Tracked:
+["Building Towards Computer Use with Anthropic - Lesson 5"]
+
+--------------------------------------------------------------------------------
+AI GENERATOR - Second Call (ai_generator.py:134)
+--------------------------------------------------------------------------------
+Claude API Request:
+{
+    "model": "claude-sonnet-4-20250514",
+    "messages": [
+        {"role": "user", "content": "Answer this question..."},
+        {"role": "assistant", "content": [tool_use_block]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_abc123",
+             "content": "[Building Towards...]\nPrompt caching retains..."}
+        ]}
+    ],
+    "system": "You are an AI assistant...",
+    "temperature": 0,
+    "max_tokens": 800
+    // NO tools parameter
+}
+
+Claude Response:
+"Prompt caching is a feature that retains some of the results of processing
+prompts between invocations to the model. This can provide significant cost
+and latency savings, especially useful when processing long contexts repeatedly,
+such as in chatbot conversations where you're processing conversation history
+over and over to generate each response."
+
+--------------------------------------------------------------------------------
+RAG SYSTEM (rag_system.py:130-140)
+--------------------------------------------------------------------------------
+response = "Prompt caching is a feature that retains..."
+sources = ["Building Towards Computer Use with Anthropic - Lesson 5"]
+
+session_manager.add_exchange(
+    "session_1",
+    "What is prompt caching in lesson 5?",
+    "Prompt caching is a feature that retains..."
+)
+
+return (response, sources)
+
+--------------------------------------------------------------------------------
+FASTAPI (app.py:68-72)
+--------------------------------------------------------------------------------
+return QueryResponse(
+    answer="Prompt caching is a feature that retains...",
+    sources=["Building Towards Computer Use with Anthropic - Lesson 5"],
+    session_id="session_1"
+)
+
+HTTP Response:
+{
+    "answer": "Prompt caching is a feature that retains...",
+    "sources": ["Building Towards Computer Use with Anthropic - Lesson 5"],
+    "session_id": "session_1"
+}
+
+--------------------------------------------------------------------------------
+FRONTEND (script.js:85)
+--------------------------------------------------------------------------------
+addMessage(
+    "Prompt caching is a feature that retains...",
+    'assistant',
+    ["Building Towards Computer Use with Anthropic - Lesson 5"]
+)
+
+Displays:
+┌─────────────────────────────────────────────────────────────────┐
+│ Assistant:                                                      │
+│                                                                 │
+│ Prompt caching is a feature that retains some of the results   │
+│ of processing prompts between invocations to the model. This   │
+│ can provide significant cost and latency savings...            │
+│                                                                 │
+│ ▼ Sources                                                       │
+│   Building Towards Computer Use with Anthropic - Lesson 5      │
+└─────────────────────────────────────────────────────────────────┘
+
+
+================================================================================
+KEY OPTIMIZATIONS IN THE FLOW
+================================================================================
+
+1. SESSION MANAGEMENT
+   - Maintains conversation context across queries
+   - Auto-truncates to last 2 exchanges (MAX_HISTORY)
+   - Enables follow-up questions without context loss
+
+2. SEMANTIC COURSE MATCHING
+   - User can say "Computer Use" instead of full title
+   - Vector search finds closest matching course
+   - More user-friendly than exact title matching
+
+3. TOOL USE PATTERN
+   - Claude decides when to search vs. answer directly
+   - Prevents unnecessary vector searches
+   - Saves API costs and latency
+
+4. DUAL COLLECTION ARCHITECTURE
+   - course_catalog: Fast course name resolution
+   - course_content: Actual content search
+   - Separation enables efficient filtered searches
+
+5. SOURCE TRACKING
+   - Sources captured during tool execution
+   - Passed separately from answer
+   - Displayed in collapsible UI for transparency
+
+6. COST CONTROLS
+   - Max 1 search per query
+   - Max 800 tokens per response
+   - Temperature 0 for consistent answers
+   - Conversation history limited to 2 exchanges
+
+7. ERROR HANDLING
+   - Empty search results handled gracefully
+   - Course not found errors returned clearly
+   - Frontend shows error messages to user
+
+
+================================================================================
+END OF TRACE
+================================================================================

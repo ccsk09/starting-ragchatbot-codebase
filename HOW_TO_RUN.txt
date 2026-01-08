@@ -1,0 +1,397 @@
+================================================================================
+HOW TO RUN THE RAG CHATBOT APPLICATION
+================================================================================
+
+This guide will walk you through setting up and running the course materials
+RAG chatbot system.
+
+
+================================================================================
+PREREQUISITES
+================================================================================
+
+1. Python 3.8 or higher
+2. uv package manager (will be installed if not present)
+3. Anthropic API key (get one at: https://console.anthropic.com/)
+
+
+================================================================================
+SETUP STEPS
+================================================================================
+
+--------------------------------------------------------------------------------
+STEP 1: Install uv Package Manager (if not installed)
+--------------------------------------------------------------------------------
+
+Windows (PowerShell):
+    powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+macOS/Linux:
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+
+
+--------------------------------------------------------------------------------
+STEP 2: Install Project Dependencies
+--------------------------------------------------------------------------------
+
+Run this command in the project root directory:
+
+    uv sync
+
+This will:
+- Read pyproject.toml and uv.lock
+- Install all required dependencies (FastAPI, ChromaDB, Anthropic SDK, etc.)
+- Set up the virtual environment
+
+
+--------------------------------------------------------------------------------
+STEP 3: Set Up Environment Variables
+--------------------------------------------------------------------------------
+
+Create a .env file in the project root:
+
+    Copy .env.example to .env:
+        cp .env.example .env          # macOS/Linux
+        copy .env.example .env        # Windows
+
+    Edit .env and add your API key:
+        ANTHROPIC_API_KEY=your_api_key_here
+
+Get your API key from:
+    https://console.anthropic.com/
+
+
+--------------------------------------------------------------------------------
+STEP 4: Verify Course Documents
+--------------------------------------------------------------------------------
+
+Check that course documents exist in the docs/ folder:
+
+    docs/
+    ├── course1_script.txt
+    ├── course2_script.txt
+    ├── course3_script.txt
+    └── course4_script.txt
+
+These will be automatically loaded when the application starts.
+
+
+================================================================================
+RUNNING THE APPLICATION
+================================================================================
+
+--------------------------------------------------------------------------------
+OPTION 1: Quick Start (Recommended)
+--------------------------------------------------------------------------------
+
+Use the provided run script:
+
+    chmod +x run.sh    # Make executable (first time only)
+    ./run.sh           # Run the application
+
+This script will:
+1. Navigate to the backend directory
+2. Start the FastAPI server with uvicorn
+3. Enable auto-reload for development
+
+
+--------------------------------------------------------------------------------
+OPTION 2: Manual Start
+--------------------------------------------------------------------------------
+
+Navigate to backend directory and run uvicorn:
+
+    cd backend
+    uv run uvicorn app:app --reload --port 8000
+
+Flags explained:
+- --reload: Auto-restart server when code changes
+- --port 8000: Run on port 8000 (default)
+
+
+--------------------------------------------------------------------------------
+OPTION 3: Production Mode (No Auto-Reload)
+--------------------------------------------------------------------------------
+
+For production deployment:
+
+    cd backend
+    uv run uvicorn app:app --host 0.0.0.0 --port 8000
+
+Production flags:
+- --host 0.0.0.0: Accept connections from any IP
+- No --reload flag (better performance)
+
+
+================================================================================
+ACCESSING THE APPLICATION
+================================================================================
+
+Once the server starts, you'll see output like:
+
+    INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+    INFO:     Started reloader process [12345] using StatReload
+    INFO:     Started server process [12346]
+    INFO:     Waiting for application startup.
+    Loading initial documents...
+    Added new course: Building Towards Computer Use with Anthropic (42 chunks)
+    Added new course: Introduction to Prompt Caching (35 chunks)
+    ...
+    INFO:     Application startup complete.
+
+
+Access Points:
+
+1. Web Interface (Main Application):
+   http://localhost:8000
+
+2. API Documentation (Interactive):
+   http://localhost:8000/docs
+
+3. Alternative API Docs:
+   http://localhost:8000/redoc
+
+
+================================================================================
+USING THE APPLICATION
+================================================================================
+
+--------------------------------------------------------------------------------
+WEB INTERFACE
+--------------------------------------------------------------------------------
+
+1. Open http://localhost:8000 in your browser
+
+2. You'll see:
+   - Chat interface with suggested questions
+   - Course statistics sidebar
+   - Message input area
+
+3. Ask questions like:
+   - "What courses are available?"
+   - "Tell me about prompt caching in lesson 5"
+   - "Who is the instructor for the Computer Use course?"
+   - "What is tool use in Claude?"
+
+4. The system will:
+   - Search relevant course content
+   - Return AI-generated answers
+   - Show sources at the bottom of each response
+
+5. Conversation history:
+   - Maintains context for follow-up questions
+   - Remembers last 2 exchanges (4 messages)
+
+
+--------------------------------------------------------------------------------
+API ENDPOINTS
+--------------------------------------------------------------------------------
+
+POST /api/query
+    Submit a question and get an AI-generated answer
+
+    Request:
+    {
+        "query": "What is prompt caching?",
+        "session_id": "session_1"  // optional
+    }
+
+    Response:
+    {
+        "answer": "Prompt caching is a feature that...",
+        "sources": ["Course Name - Lesson 5"],
+        "session_id": "session_1"
+    }
+
+
+GET /api/courses
+    Get course statistics
+
+    Response:
+    {
+        "total_courses": 4,
+        "course_titles": [
+            "Building Towards Computer Use with Anthropic",
+            "Introduction to Prompt Caching",
+            ...
+        ]
+    }
+
+
+================================================================================
+TROUBLESHOOTING
+================================================================================
+
+--------------------------------------------------------------------------------
+Problem: "Command 'uv' not found"
+--------------------------------------------------------------------------------
+
+Solution:
+    Install uv package manager (see Step 1 above)
+
+
+--------------------------------------------------------------------------------
+Problem: "ANTHROPIC_API_KEY not found"
+--------------------------------------------------------------------------------
+
+Solution:
+    1. Create .env file in project root
+    2. Add: ANTHROPIC_API_KEY=your_api_key_here
+    3. Restart the server
+
+
+--------------------------------------------------------------------------------
+Problem: "No courses loaded" / "0 courses available"
+--------------------------------------------------------------------------------
+
+Solution:
+    1. Check that docs/ folder exists in project root
+    2. Verify .txt files are present in docs/
+    3. Check server logs for document processing errors
+    4. To force reload: Set clear_existing=True in app.py:95
+
+
+--------------------------------------------------------------------------------
+Problem: Port 8000 already in use
+--------------------------------------------------------------------------------
+
+Solution:
+    Use a different port:
+        uv run uvicorn app:app --reload --port 8001
+
+    Access at: http://localhost:8001
+
+
+--------------------------------------------------------------------------------
+Problem: "Module not found" errors
+--------------------------------------------------------------------------------
+
+Solution:
+    Reinstall dependencies:
+        uv sync --force
+
+
+--------------------------------------------------------------------------------
+Problem: CORS errors in browser console
+--------------------------------------------------------------------------------
+
+Solution:
+    Check that:
+    1. Backend is running on same domain as frontend
+    2. CORS middleware is configured (it is by default)
+    3. No proxy/firewall blocking requests
+
+
+--------------------------------------------------------------------------------
+Problem: ChromaDB errors
+--------------------------------------------------------------------------------
+
+Solution:
+    Delete and rebuild the database:
+        rm -rf backend/chroma_db     # macOS/Linux
+        rmdir /s backend\chroma_db   # Windows
+
+    Then restart the server (will rebuild automatically)
+
+
+================================================================================
+DEVELOPMENT WORKFLOW
+================================================================================
+
+1. Make code changes
+   - Frontend: Edit files in frontend/
+   - Backend: Edit files in backend/
+
+2. Changes are automatically detected
+   - Backend: Auto-reloads with --reload flag
+   - Frontend: Refresh browser (no-cache headers enabled)
+
+3. View logs in terminal
+   - Request logs
+   - Error messages
+   - Document loading progress
+
+4. Test changes
+   - Use web interface at http://localhost:8000
+   - Use API docs at http://localhost:8000/docs
+   - Run test queries
+
+
+================================================================================
+STOPPING THE APPLICATION
+================================================================================
+
+Press CTRL+C in the terminal where the server is running
+
+You'll see:
+    INFO:     Shutting down
+    INFO:     Waiting for application shutdown.
+    INFO:     Application shutdown complete.
+
+
+================================================================================
+CONFIGURATION
+================================================================================
+
+Key settings are in backend/config.py:
+
+- ANTHROPIC_MODEL: claude-sonnet-4-20250514
+- EMBEDDING_MODEL: all-MiniLM-L6-v2
+- CHUNK_SIZE: 800 characters
+- CHUNK_OVERLAP: 100 characters
+- MAX_RESULTS: 5 search results per query
+- MAX_HISTORY: 2 conversation exchanges
+- CHROMA_PATH: ./chroma_db
+
+To change these, edit config.py and restart the server.
+
+
+================================================================================
+ADDING NEW COURSE DOCUMENTS
+================================================================================
+
+1. Add .txt file to docs/ folder
+
+   Format:
+   Course Title: [Course Name]
+   Course Link: [URL]
+   Course Instructor: [Instructor Name]
+
+   Lesson 0: [Lesson Title]
+   Lesson Link: [URL]
+   [Lesson content...]
+
+2. Restart the server
+   - Existing courses are skipped
+   - New courses are automatically processed
+
+3. To force rebuild all courses:
+   - Edit backend/app.py line 95
+   - Change: clear_existing=False to clear_existing=True
+   - Restart server
+   - Change back to False
+
+
+================================================================================
+NEXT STEPS
+================================================================================
+
+Once the application is running:
+
+1. Try the suggested questions in the web interface
+2. Explore the API documentation at /docs
+3. Test with your own course-related questions
+4. Add your own course documents
+5. Monitor the console logs to understand the flow
+
+
+For more details on the architecture and implementation, see:
+- codebase_documentation.txt (system overview)
+- query_flow_trace.txt (detailed flow explanation)
+- query_flow_diagram.txt (visual diagram)
+- CLAUDE.md (comprehensive project documentation)
+
+
+================================================================================
+END OF GUIDE
+================================================================================

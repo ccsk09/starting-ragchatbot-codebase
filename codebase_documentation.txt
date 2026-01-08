@@ -1,0 +1,228 @@
+================================================================================
+CODEBASE OVERVIEW
+================================================================================
+
+This is a RAG (Retrieval-Augmented Generation) chatbot system for querying
+course materials. It combines vector search with Claude AI to provide
+intelligent, context-aware answers about course content.
+
+--------------------------------------------------------------------------------
+PROJECT STRUCTURE
+--------------------------------------------------------------------------------
+
+starting-ragchatbot-codebase/
+├── backend/              # FastAPI backend + RAG logic
+│   ├── app.py           # FastAPI server & API endpoints
+│   ├── rag_system.py    # Main orchestrator
+│   ├── vector_store.py  # ChromaDB integration
+│   ├── ai_generator.py  # Claude API integration
+│   ├── document_processor.py  # Document parsing & chunking
+│   ├── search_tools.py  # Tool use implementation for Claude
+│   ├── session_manager.py     # Conversation history
+│   ├── models.py        # Data models (Course, Lesson, etc.)
+│   └── config.py        # Configuration & environment vars
+├── frontend/            # Web interface
+│   ├── index.html       # Chat UI
+│   ├── script.js        # Frontend logic
+│   └── style.css        # Styling
+├── docs/                # Course materials (4 course scripts)
+├── .env.example         # Environment template
+├── pyproject.toml       # Python dependencies (uv)
+├── run.sh               # Quick start script
+└── CLAUDE.md           # Project documentation
+
+--------------------------------------------------------------------------------
+TECH STACK
+--------------------------------------------------------------------------------
+
+- Backend: FastAPI (Python)
+- Vector DB: ChromaDB with all-MiniLM-L6-v2 embeddings
+- AI: Anthropic Claude Sonnet 4 with tool use
+- Package Manager: uv
+- Frontend: Vanilla HTML/CSS/JavaScript
+
+--------------------------------------------------------------------------------
+KEY FEATURES
+--------------------------------------------------------------------------------
+
+1. Dual Collection Architecture:
+   - course_catalog: Course metadata & lesson info
+   - course_content: Chunked course content for semantic search
+
+2. Intelligent Search: Claude decides when to search and with what filters
+   (course name, lesson number)
+
+3. Conversation Memory: Session-based history tracking (last 2 exchanges)
+
+4. Source Tracking: Returns sources with answers for transparency
+
+5. Auto-loading: Documents from docs/ loaded on startup (skips existing)
+
+--------------------------------------------------------------------------------
+API ENDPOINTS
+--------------------------------------------------------------------------------
+
+- POST /api/query - Submit questions, get AI answers with sources
+- GET /api/courses - Course statistics
+- GET / - Serves web interface
+- GET /docs - API documentation
+
+--------------------------------------------------------------------------------
+HOW IT WORKS
+--------------------------------------------------------------------------------
+
+1. User asks a question via web UI
+2. RAGSystem coordinates the flow
+3. Claude decides if search is needed (tool use pattern)
+4. If yes: Searches vector store with semantic filters
+5. Claude generates answer from search results + conversation history
+6. Response + sources returned to UI
+
+The system is production-ready with persistent storage (ChromaDB), configurable
+chunking (800 chars, 100 overlap), and cost controls (max 1 search/query, 800
+tokens/response).
+
+--------------------------------------------------------------------------------
+CORE ARCHITECTURE PATTERN
+--------------------------------------------------------------------------------
+
+The system follows a clean separation of concerns:
+
+- Data Layer: vector_store.py + ChromaDB (persistence)
+- Processing Layer: document_processor.py (parsing/chunking)
+- AI Layer: ai_generator.py + search_tools.py (Claude integration)
+- Orchestration: rag_system.py (coordinates everything)
+- API Layer: app.py (FastAPI endpoints)
+- State Management: session_manager.py (conversation context)
+
+--------------------------------------------------------------------------------
+SMART FEATURES
+--------------------------------------------------------------------------------
+
+1. Semantic Course Matching: Can search by course name using fuzzy matching
+   (e.g., "intro to ML" finds "Introduction to Machine Learning")
+
+2. Contextual Chunking: First chunk of each lesson gets lesson context
+   prepended for better retrieval
+
+3. Cost Controls: Limited to 1 search per query and 800 tokens per response
+
+4. Deduplication: Won't reload documents already in the database (compares
+   by course title)
+
+
+================================================================================
+DOCUMENT PROCESSING PIPELINE
+================================================================================
+
+--------------------------------------------------------------------------------
+1. DOCUMENT FORMAT EXPECTED
+--------------------------------------------------------------------------------
+
+Documents follow this structure:
+
+Course Title: [Course Name]
+Course Link: [URL]
+Course Instructor: [Instructor Name]
+
+Lesson 0: [Lesson Title]
+Lesson Link: [URL]
+[Lesson content...]
+
+Lesson 1: [Next Lesson]
+...
+
+Example from course1_script.txt:
+Course Title: Building Towards Computer Use with Anthropic
+Course Link: https://www.deeplearning.ai/short-courses/...
+Course Instructor: Colt Steele
+
+Lesson 0: Introduction
+Lesson Link: https://learn.deeplearning.ai/courses/...
+Welcome to Building Toward Computer Use with Anthropic...
+
+--------------------------------------------------------------------------------
+2. METADATA EXTRACTION (document_processor.py:110-146)
+--------------------------------------------------------------------------------
+
+The processor extracts from the first few lines:
+- Course Title: Parsed from "Course Title: ..." (used as unique ID)
+- Course Link: Optional URL to the course
+- Instructor: Optional instructor name
+- Creates a Course object with this metadata
+
+--------------------------------------------------------------------------------
+3. LESSON PARSING (document_processor.py:148-218)
+--------------------------------------------------------------------------------
+
+For each lesson marker (e.g., "Lesson 0: Introduction"):
+- Extracts lesson number and title
+- Looks for optional "Lesson Link:" on next line
+- Collects all content until the next lesson marker
+- Creates Lesson objects added to the course
+
+--------------------------------------------------------------------------------
+4. TEXT CHUNKING (document_processor.py:25-91)
+--------------------------------------------------------------------------------
+
+Smart sentence-based chunking:
+- Splits on sentence boundaries using regex that handles abbreviations
+- Chunk size: 800 characters (configurable)
+- Overlap: 100 characters between chunks for context continuity
+
+Algorithm:
+1. Split text into sentences
+2. Build chunks by adding sentences until reaching 800 chars
+3. Calculate overlap by counting back from end of chunk
+4. Next chunk starts with overlapping sentences
+
+Example: If chunk ends with 3 sentences and overlap is 100 chars, next chunk
+starts by including the last 1-2 sentences from previous chunk.
+
+--------------------------------------------------------------------------------
+5. CONTEXT ENHANCEMENT (document_processor.py:184-234)
+--------------------------------------------------------------------------------
+
+Critical feature - Adds context to chunks for better retrieval:
+- First chunk of lesson: "Lesson {N} content: {chunk_text}"
+- Last lesson chunks: "Course {title} Lesson {N} content: {chunk_text}"
+
+This helps the vector search understand which lesson/course a chunk belongs to.
+
+--------------------------------------------------------------------------------
+6. COURSECHUNK CREATION (document_processor.py:190-197)
+--------------------------------------------------------------------------------
+
+Each chunk becomes a CourseChunk object with:
+- content: The text (with added context)
+- course_title: Which course it belongs to
+- lesson_number: Which lesson (optional)
+- chunk_index: Sequential position in document
+
+--------------------------------------------------------------------------------
+7. FALLBACK HANDLING (document_processor.py:245-257)
+--------------------------------------------------------------------------------
+
+If no lesson markers found, treats entire document as single course with no
+lesson structure.
+
+--------------------------------------------------------------------------------
+PROCESSING FLOW SUMMARY
+--------------------------------------------------------------------------------
+
+Course Document → Read File → Extract Metadata → Parse Lessons
+    ↓
+Split Each Lesson into Sentences → Build 800-char Chunks with 100-char Overlap
+    ↓
+Add Context ("Course X Lesson Y content: ...") → Create CourseChunk Objects
+    ↓
+Return (Course, List[CourseChunk]) → Sent to VectorStore
+
+The sentence-based chunking preserves semantic meaning (doesn't cut
+mid-sentence), while overlap ensures important context isn't lost at chunk
+boundaries. The added context helps the embedding model understand the chunk's
+position in the course structure.
+
+================================================================================
+END OF DOCUMENTATION
+================================================================================
